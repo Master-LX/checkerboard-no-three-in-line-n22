@@ -1,0 +1,88 @@
+{
+  "theorem": "D_mono(22) = 33",
+  "verified_complete_unsat_34": true,
+  "checkpoint_file": "n22_shards_checkpoint.jsonl",
+  "checkpoint_sha256": "173db31464c90feab41d42c0988b676a6a218e63101a48c4a6e22b95c7b682ea",
+  "canonical_shards_verified": 121,
+  "canonical_shards_total": 121,
+  "main_diagonal_pairs_covered": 231,
+  "dp2_dn2_pair_configs_per_shard": 36100,
+  "feasible_34_witnesses_found": 0,
+  "uncovered_shards": [],
+  "total_jsonl_records": 1934,
+  "infeasible_leaf_and_summary_records": 1758,
+  "historical_timeout_unknown_records": 176,
+  "cumulative_conflicts": 3474920910,
+  "cumulative_cpu_seconds": 1395678.12,
+  "cumulative_cpu_core_hours": 387.69,
+  "closure_breakdown_by_mode": {
+    "21way_sym21": 65,
+    "6way_dp2": 33,
+    "6way_plus_dn2_rescue": 4,
+    "whole_shard": 19
+  },
+  "budget_band_summary": {
+    "rem 00..39": {
+      "shards": 9,
+      "conflicts": 495915,
+      "cpu_hours": 0.02
+    },
+    "rem 100..112": {
+      "shards": 33,
+      "conflicts": 2297560001,
+      "cpu_hours": 272.12
+    },
+    "rem 40..59": {
+      "shards": 22,
+      "conflicts": 60623575,
+      "cpu_hours": 4.64
+    },
+    "rem 60..79": {
+      "shards": 24,
+      "conflicts": 406712241,
+      "cpu_hours": 49.65
+    },
+    "rem 80..99": {
+      "shards": 33,
+      "conflicts": 709529178,
+      "cpu_hours": 61.27
+    }
+  },
+  "top5_hardest_shards": [
+    {
+      "shard_id": "D0_03_18",
+      "rem_budget": 112,
+      "mode": "21way_sym21",
+      "conflicts": 157068632,
+      "cpu_hours": 22.72
+    },
+    {
+      "shard_id": "D0_02_18",
+      "rem_budget": 112,
+      "mode": "21way_sym21",
+      "conflicts": 146199791,
+      "cpu_hours": 22.62
+    },
+    {
+      "shard_id": "D0_02_03",
+      "rem_budget": 112,
+      "mode": "21way_sym21",
+      "conflicts": 138547928,
+      "cpu_hours": 17.8
+    },
+    {
+      "shard_id": "D0_02_19",
+      "rem_budget": 112,
+      "mode": "21way_sym21",
+      "conflicts": 136712845,
+      "cpu_hours": 22.42
+    },
+    {
+      "shard_id": "D0_03_04",
+      "rem_budget": 112,
+      "mode": "21way_sym21",
+      "conflicts": 103634644,
+      "cpu_hours": 15.83
+    }
+  ]
+}
