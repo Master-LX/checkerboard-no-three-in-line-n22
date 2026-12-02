@@ -334,8 +334,9 @@ inductive LineKind where
   | diffPos (d  : Nat) -- 正差对角线 x = y + d
   | diffNeg (d  : Nat) -- 负差对角线 y = x + d
   | sum     (s0 : Nat) -- 和对角线 x + y = s0
+  deriving DecidableEq
 
-def OnLineProp (L : LineKind) (p : Point) : Prop :=
+abbrev OnLineProp (L : LineKind) (p : Point) : Prop :=
   match L with
   | LineKind.horiz   y0 => p.2 = y0
   | LineKind.vert    x0 => p.1 = x0
@@ -477,7 +478,7 @@ theorem countOnLine_zero_of_two (L : LineKind) (p1 p2 : Point) :
 theorem countOnLine_le_one_of_one (L : LineKind) (p1 : Point) :
     (ps : List Point) → OnLineProp L p1 → NoCollinearWithOne p1 ps →
     countOnLine L ps ≤ 1
-  | [],         _,  _  => by omega
+  | [],         _,  _  => by change 0 ≤ 1; omega
   | p2 :: rest, h1, h1s => by
     have hstep : countOnLine L (p2 :: rest) = countOnLine L rest + bit (onLineB L p2) := rfl
     if hb : onLineB L p2 = true then
@@ -492,7 +493,7 @@ theorem countOnLine_le_one_of_one (L : LineKind) (p1 : Point) :
 
 theorem countOnLine_le_two (L : LineKind) :
     (S : List Point) → NoThreeCollinear S → countOnLine L S ≤ 2
-  | [],         _     => by omega
+  | [],         _     => by change 0 ≤ 2; omega
   | p1 :: rest, hntil => by
     have hstep : countOnLine L (p1 :: rest) = countOnLine L rest + bit (onLineB L p1) := rfl
     if hb : onLineB L p1 = true then
@@ -572,7 +573,7 @@ theorem fubini_weights :
 theorem sumLineCounts_le_cap :
     (ls : List WeightedLine) → (S : List Point) → NoThreeCollinear S →
     sumLineCounts ls S ≤ dualCapacity ls
-  | [],            _, _     => by omega
+  | [],            _, _     => by change 0 ≤ 0; omega
   | (w, L) :: rest, S, hntil => by
     have hc : countOnLine L S ≤ 2 := countOnLine_le_two L S hntil
     have hw : w * countOnLine L S ≤ w * 2 := mul_le_mul_two w (countOnLine L S) hc
@@ -938,8 +939,8 @@ theorem diag_main_33_anchor_unique (d p : Nat) (hd : d ≤ 2) (hsum : d + 2 * p 
     d = 1 ∧ p = 16 := by
   omega
 
-/-- 垂直于主对角线的和对角线 Chvátal-Gomory 整除团加强：$d_s + 2 p_s \le 2 \implies d_s + p_s \le 1$ -/
-theorem sum_diag_clique_strengthening (d_s p_s : Nat) (h : d_s + 2 * p_s ≤ 2) :
+/-- 垂直于主对角线的和对角线（与 $D_0$ 至多交于单点 $d_s \le 1$）团加强：$d_s + 2 p_s \le 2 \implies d_s + p_s \le 1$ -/
+theorem sum_diag_clique_strengthening (d_s p_s : Nat) (hd : d_s ≤ 1) (h : d_s + 2 * p_s ≤ 2) :
     d_s + p_s ≤ 1 := by
   omega
 
@@ -1175,13 +1176,16 @@ theorem line_slack_le_excess :
       omega
 
 theorem mem_d0_22  : MemWL (117, LineKind.diffPos 0) dualLines22_c0 :=
-  memWLB_sound (117, LineKind.diffPos 0) dualLines22_c0 rfl
+  memWLB_sound (117, LineKind.diffPos 0) dualLines22_c0
+    (rfl : memWLB (117, LineKind.diffPos 0) dualLines22_c0 = true)
 
 theorem mem_dp2_22 : MemWL (115, LineKind.diffPos 2) dualLines22_c0 :=
-  memWLB_sound (115, LineKind.diffPos 2) dualLines22_c0 rfl
+  memWLB_sound (115, LineKind.diffPos 2) dualLines22_c0
+    (rfl : memWLB (115, LineKind.diffPos 2) dualLines22_c0 = true)
 
 theorem mem_dn2_22 : MemWL (115, LineKind.diffNeg 2) dualLines22_c0 :=
-  memWLB_sound (115, LineKind.diffNeg 2) dualLines22_c0 rfl
+  memWLB_sound (115, LineKind.diffNeg 2) dualLines22_c0
+    (rfl : memWLB (115, LineKind.diffNeg 2) dualLines22_c0 = true)
 
 /--
 无条件内核证明（中央主对角线 $D_0$ 强制满载引理）：
@@ -1263,7 +1267,7 @@ theorem sym21_pairs_count :
 /--
 终局合并主定理（Conditional-to-Certified Resolution of $D_{\mathrm{mono}}(22) = 33$）：
 结合本文内核无条件验证的对偶上界 $|S| \le 34$ 与 33 子显式合法构型，
-一旦 121 个规范主对角分片排除基数为 34 的解（已由 CaDiCaL 经 3,474,920,910 次冲突、`n22_proof_auditor.py` 零信任叶级审计证伪），
+一旦 121 个规范主对角分片排除基数为 34 的解（已由 CaDiCaL 经 3,474,920,910 次冲突、`n22_proof_auditor.py` 独立分片覆盖完备性校验证伪），
 即严格确立 $D_{\mathrm{mono}}(22, 0) = D_{\mathrm{mono}}(22, 1) = 33$。
 -/
 theorem theorem_n22_exact_33_from_unsat34

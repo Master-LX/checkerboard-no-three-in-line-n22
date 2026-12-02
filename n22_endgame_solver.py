@@ -1,32 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-n22_endgame_solver.py (v3.2 - Bucketed GAC MDD + 21-Way Symmetric DP_2 x DN_2 Sub-Sharding)
-===========================================================================================
+n22_endgame_solver.py (v3.3 - Bucketed GAC MDD + Spot-Check + DIMACS CNF & DRAT Export)
+========================================================================================
 Endgame Multi-Level Sub-Sharding + CaDiCaL (python-sat) / Pure-CDCL (OR-Tools) Solver
-for Closing All Remaining Shards of D_mono(22) in {33, 34}.
+for Closing All 121 Canonical Shards of D_mono(22) = 33.
 
-v3.2 Upgrades (100% Backward-Compatible with Existing `n22_shards_checkpoint.jsonl`):
--------------------------------------------------------------------------------------
-1. **Bucketed Generalized Arc-Consistent (GAC) MDD Compiler (`encode_pb_equals_bucketed_mdd`)**:
-   - Groups identical pseudo-Boolean weights (only <= 34 distinct weights across 216 literals)
-     via exact iff sequential unary counters before building the forward-backward MDD.
-   - Cuts auxiliary MDD variables by **6.6x** (16,562 -> 2,514 at rem=112) and MDD clauses by
-     **3.4x** (79,596 -> 23,675), boosting CaDiCaL unit-propagation speed dramatically while
-     preserving 100% forward + backward subset-sum GAC pruning (zero `pindakaas` needed).
-2. **2-Line `DP_2 x DN_2` Sub-Sharding with Main-Diagonal Symmetry Folding (`21` vs `36`)**:
-   - **Seamless Rescue of Stuck `5/6` Shards**: Any shard that already has 1..5 `DP_2` sub-shards
-     proven in `n22_shards_checkpoint.jsonl` keeps all proven `DP_2` sub-shards and splits ONLY
-     its remaining unclosed `DP_2` composition(s) 6-way along `DN_2` (`legacy_split` mode),
-     breaking 90-minute stragglers across all CPU cores immediately!
-   - **21-Way `sym21` Split for Untouched Shards**: Because `sigma_main: (x, y) <-> (y, x)` fixes
-     every diagonal shard `D0_i_j` and maps `DP_2` point-for-point onto `DN_2`, untouched shards
-     restrict to `idx(comp_DP2) <= idx(comp_DN2)` (only `21` micro-shards instead of `36` — a
-     41.7% algebraic reduction; the 15 off-diagonal pairs need zero `lex_leq` clauses!).
-3. **Zero Timer-Thread Tracebacks on `Cadical195`**:
-   - Replaces unsupported `threading.Timer(..., slv.interrupt)` with native C++ `slv.conf_budget`
-     when `--conf-limit > 0`, and runs exact unlimited solving (`--conf-limit 0`) by default so
-     zero CPU cycles are ever discarded as `UNKNOWN`.
+v3.3 Verification & Auditability Upgrades (100% Backward-Compatible with v3.2):
+-------------------------------------------------------------------------------
+1. **Clean-Room Independent Spot-Check Mode (`--spot-check`)**:
+   - Reviewers can re-solve any subset of shards from scratch WITHOUT reading or trusting
+     `n22_shards_checkpoint.jsonl` (e.g., `--spot-check fast5`, `--spot-check fast15`, or
+     `--spot-check D0_00_21,D0_00_01,D0_00_11`).
+2. **Self-Contained Pure-Python DIMACS `.cnf` Exporter (`--cnf-dir <dir>`)**:
+   - Builds the exact Bucketed-MDD CNF formula using zero external SAT libraries and writes
+     standard DIMACS `.cnf` files (`<unit_id>.cnf`) so ANY independent certified SAT solver
+     or proof checker (`cadical`, `kissat`, `cake_lpr`) can verify UNSAT directly.
+3. **Genuine DRAT Refutation Certificate Export (`--drat-dir <dir>`)**:
+   - When running with `python-sat` (`Cadical195`), enables native `with_proof=True` proof
+     logging and writes `<unit_id>.drat` refutation certificates for zero-trust verification
+     with `drat-trim` (`drat-trim <unit_id>.cnf <unit_id>.drat`).
 """
 
 import argparse
@@ -38,7 +31,12 @@ import time
 from collections import defaultdict
 from itertools import combinations
 from math import gcd
-from ortools.sat.python import cp_model
+
+try:
+    from ortools.sat.python import cp_model
+    HAS_ORTOOLS = True
+except Exception:
+    HAS_ORTOOLS = False
 
 try:
     from pysat.card import CardEnc, EncType as CardEncType
@@ -174,12 +172,12 @@ def enumerate_121_shards(order="high-cost"):
     return shards
 
 
-# ---------------- Self-Contained Bucketed GAC PB Equality MDD Compiler ----------------
+# ---------------- Self-Contained Bucketed GAC PB & Cardinality CNF Compiler ----------------
 def build_bucket_exact_indicators(clauses, alloc_var, b_lits, mc):
     """
-    Given bucket literals `b_lits` (len >= 1) sharing weight `w` and max allowed count `mc`
-    (1 <= mc <= len(b_lits)), enforces `sum(b_lits) <= mc` via an iff unary sequential counter
-    and returns `eq[0..mc]` where literal `eq[c]` is True iff `sum(b_lits) == c`.
+    Given literals `b_lits` (len >= 1) and max allowed count `mc` (1 <= mc <= len(b_lits)),
+    enforces `sum(b_lits) <= mc` via an iff unary sequential counter and returns `eq[0..mc]`
+    where literal `eq[c]` is True iff `sum(b_lits) == c`.
     """
     nb = len(b_lits)
     if nb == 1:
@@ -232,11 +230,36 @@ def build_bucket_exact_indicators(clauses, alloc_var, b_lits, mc):
     return eq
 
 
+def add_card_atmost_pure(clauses, alloc_var, lits, bound):
+    if len(lits) <= bound:
+        return
+    if bound == 0:
+        for x in lits:
+            clauses.append([-x])
+        return
+    build_bucket_exact_indicators(clauses, alloc_var, lits, bound)
+
+
+def add_card_equals_pure(clauses, alloc_var, lits, bound):
+    if bound < 0 or bound > len(lits):
+        clauses.append([])
+        return
+    if bound == 0:
+        for x in lits:
+            clauses.append([-x])
+        return
+    if bound == len(lits):
+        for x in lits:
+            clauses.append([x])
+        return
+    eq = build_bucket_exact_indicators(clauses, alloc_var, lits, bound)
+    clauses.append([eq[bound]])
+
+
 def encode_pb_equals_bucketed_mdd(clauses, alloc_var, lits, weights, bound):
     """
     Compile exact pseudo-Boolean equality `sum(weights[k] * lits[k]) == bound` into compact
-    generalized arc-consistent CNF by bucketing equal weights first (6.6x fewer MDD variables
-    and 3.4x fewer clauses than flat layer-per-literal MDD, zero `pindakaas` dependency).
+    generalized arc-consistent CNF by bucketing equal weights first.
     """
     if bound < 0:
         clauses.append([])
@@ -327,6 +350,174 @@ def encode_pb_equals_bucketed_mdd(clauses, alloc_var, lits, weights, bound):
                     clauses.append([-tv, -eq[c], st_var[(k, t - c * w)]])
 
 
+def add_lex_leq_cnf(clauses, alloc_var, x_lits, y_lits, strict=False):
+    pairs = [(a, b) for a, b in zip(x_lits, y_lits) if a != b]
+    if not pairs:
+        if strict:
+            clauses.append([])
+        return
+    m = len(pairs)
+    same = []
+    for xk, yk in pairs:
+        sk = alloc_var()
+        clauses.append([-sk, -xk, yk])
+        clauses.append([-sk, xk, -yk])
+        clauses.append([xk, yk, sk])
+        clauses.append([-xk, -yk, sk])
+        same.append(sk)
+
+    clauses.append([-pairs[0][0], pairs[0][1]])
+    prev_eq = same[0]
+    for k in range(1, m):
+        xk, yk = pairs[k]
+        clauses.append([-prev_eq, -xk, yk])
+        if k + 1 < m or strict:
+            eq_next = alloc_var()
+            clauses.append([-prev_eq, -same[k], eq_next])
+            clauses.append([-eq_next, prev_eq])
+            clauses.append([-eq_next, same[k]])
+            prev_eq = eq_next
+    if strict:
+        clauses.append([-prev_eq])
+
+
+def build_unit_cnf(shard, dp2_comp, dn2_comp, mode, forced_zero_names, use_pysat_card=True):
+    """
+    Constructs the exact CNF clauses and variable count for a shard / micro-shard.
+    Works both with `python-sat` CardEnc and in 100% pure Python (when `use_pysat_card=False`
+    or `HAS_PYSAT=False`) for zero-dependency DIMACS `.cnf` export.
+    """
+    i, j = shard["i"], shard["j"]
+    rem = shard["rem_budget"]
+    clauses = []
+
+    if HAS_PYSAT and use_pysat_card:
+        vpool = IDPool()
+        alloc_var = vpool.id
+        z_lit = [vpool.id(f"z_{u}") for u in range(len(PTS))]
+
+        for idxs in ALL_LINES:
+            lits = [z_lit[u] for u in idxs]
+            if len(lits) <= 5:
+                for a, b, c in combinations(lits, 3):
+                    clauses.append([-a, -b, -c])
+            else:
+                cnf_c = CardEnc.atmost(lits=lits, bound=2, vpool=vpool, encoding=CardEncType.seqcounter)
+                clauses.extend(cnf_c.clauses)
+
+        cnf_tot = CardEnc.equals(lits=z_lit, bound=34, vpool=vpool, encoding=CardEncType.totalizer)
+        clauses.extend(cnf_tot.clauses)
+
+        def add_eq(lits, bnd):
+            ce = CardEnc.equals(lits=lits, bound=bnd, vpool=vpool, encoding=CardEncType.seqcounter)
+            clauses.extend(ce.clauses)
+    else:
+        top_v = [0]
+
+        def alloc_var():
+            top_v[0] += 1
+            return top_v[0]
+
+        z_lit = [alloc_var() for _ in range(len(PTS))]
+        for idxs in ALL_LINES:
+            lits = [z_lit[u] for u in idxs]
+            if len(lits) <= 5:
+                for a, b, c in combinations(lits, 3):
+                    clauses.append([-a, -b, -c])
+            else:
+                add_card_atmost_pure(clauses, alloc_var, lits, 2)
+
+        add_card_equals_pure(clauses, alloc_var, z_lit, 34)
+
+        def add_eq(lits, bnd):
+            add_card_equals_pure(clauses, alloc_var, lits, bnd)
+
+    for k in range(N):
+        u_diag = IDX[(k, k)]
+        clauses.append([z_lit[u_diag]] if k in (i, j) else [-z_lit[u_diag]])
+
+    if dp2_comp is not None:
+        for seg, cnt in zip(DP2_SEGS, dp2_comp):
+            seg_lits = [z_lit[u] for u in seg]
+            if cnt == 0:
+                for lit in seg_lits:
+                    clauses.append([-lit])
+            else:
+                add_eq(seg_lits, cnt)
+
+    if dn2_comp is not None:
+        for seg, cnt in zip(DN2_SEGS, dn2_comp):
+            seg_lits = [z_lit[u] for u in seg]
+            if cnt == 0:
+                for lit in seg_lits:
+                    clauses.append([-lit])
+            else:
+                add_eq(seg_lits, cnt)
+
+    for u, (px, py) in enumerate(PTS):
+        if px != py and RC[u] > rem:
+            clauses.append([-z_lit[u]])
+
+    pb_lits = []
+    pb_weights = []
+    for u, (px, py) in enumerate(PTS):
+        if px != py and 0 < RC[u] <= rem:
+            pb_lits.append(z_lit[u])
+            pb_weights.append(RC[u])
+
+    for name, w, idxs in DUAL_LINES:
+        line_lits = [z_lit[u] for u in idxs]
+        if name in forced_zero_names or w > rem:
+            add_eq(line_lits, 2)
+        else:
+            max_s = min(2, rem // w)
+            if max_s == 1:
+                s1 = alloc_var()
+                add_eq(line_lits + [s1], 2)
+                pb_lits.append(s1)
+                pb_weights.append(w)
+            else:
+                s1 = alloc_var()
+                s2 = alloc_var()
+                clauses.append([-s2, s1])
+                add_eq(line_lits + [s1, s2], 2)
+                pb_lits.extend([s1, s2])
+                pb_weights.extend([w, w])
+
+    encode_pb_equals_bucketed_mdd(clauses, alloc_var, pb_lits, pb_weights, rem)
+
+    need_main_lex = not (mode == "sym21" and dp2_comp != dn2_comp)
+    if need_main_lex:
+        add_lex_leq_cnf(
+            clauses,
+            alloc_var,
+            [z_lit[u1] for u1, _ in UPPER_PAIRS_IDX],
+            [z_lit[u2] for _, u2 in UPPER_PAIRS_IDX],
+            strict=True,
+        )
+    if shard["central_sym_pair"] and dp2_comp is None and dn2_comp is None:
+        add_lex_leq_cnf(clauses, alloc_var, z_lit, [z_lit[IDX[(21 - x, 21 - y)]] for (x, y) in PTS], strict=True)
+        add_lex_leq_cnf(clauses, alloc_var, z_lit, [z_lit[IDX[(21 - y, 21 - x)]] for (x, y) in PTS], strict=True)
+
+    max_var = max((abs(lit) for cl in clauses for lit in cl), default=len(z_lit))
+    return z_lit, clauses, max_var
+
+
+def write_dimacs_cnf(cnf_path, clauses, max_var, comment_header=""):
+    os.makedirs(os.path.dirname(os.path.abspath(cnf_path)), exist_ok=True)
+    with open(cnf_path, "w", encoding="utf-8") as f:
+        if comment_header:
+            for line in comment_header.splitlines():
+                f.write(f"c {line}\n")
+        # In standard DIMACS CNF, an empty clause `[]` is written as `0`
+        f.write(f"p cnf {max_var} {len(clauses)}\n")
+        for cl in clauses:
+            if cl:
+                f.write(" ".join(str(x) for x in cl) + " 0\n")
+            else:
+                f.write("0\n")
+
+
 # ---------------- CP-SAT Pure-CDCL Backend ----------------
 def add_lex_leq_cpsat(model, x_vars, y_vars, prefix, strict=False):
     pairs = [(a, b) for a, b in zip(x_vars, y_vars) if a is not b]
@@ -357,6 +548,8 @@ def add_lex_leq_cpsat(model, x_vars, y_vars, prefix, strict=False):
 
 
 def solve_unit_cpsat(shard, dp2_comp, dn2_comp, mode, workers, max_time, forced_zero_names):
+    if not HAS_ORTOOLS:
+        raise RuntimeError("Neither `python-sat` nor `ortools` is installed in this Python environment.")
     i, j = shard["i"], shard["j"]
     rem = shard["rem_budget"]
     model = cp_model.CpModel()
@@ -400,7 +593,6 @@ def solve_unit_cpsat(shard, dp2_comp, dn2_comp, mode, workers, max_time, forced_
     rc_terms = [RC[u] * z[u] for u in range(len(PTS)) if PTS[u][0] != PTS[u][1] and 0 < RC[u] <= rem]
     model.Add(sum(rc_terms) + sum(slack_terms) == rem)
 
-    # In `sym21` mode with dp2_comp != dn2_comp, main-diagonal symmetry is ALREADY strictly broken!
     need_main_lex = not (mode == "sym21" and dp2_comp != dn2_comp)
     if need_main_lex:
         add_lex_leq_cpsat(
@@ -430,132 +622,30 @@ def solve_unit_cpsat(shard, dp2_comp, dn2_comp, mode, workers, max_time, forced_
     return st_name, dt, slv.NumConflicts(), witness
 
 
-# ---------------- Pure CNF + CaDiCaL (python-sat) Backend ----------------
-def add_lex_leq_cnf(clauses, alloc_var, x_lits, y_lits, strict=False):
-    pairs = [(a, b) for a, b in zip(x_lits, y_lits) if a != b]
-    if not pairs:
-        if strict:
-            clauses.append([])
-        return
-    m = len(pairs)
-    same = []
-    for xk, yk in pairs:
-        sk = alloc_var()
-        clauses.append([-sk, -xk, yk])
-        clauses.append([-sk, xk, -yk])
-        clauses.append([xk, yk, sk])
-        clauses.append([-xk, -yk, sk])
-        same.append(sk)
-
-    clauses.append([-pairs[0][0], pairs[0][1]])
-    prev_eq = same[0]
-    for k in range(1, m):
-        xk, yk = pairs[k]
-        clauses.append([-prev_eq, -xk, yk])
-        if k + 1 < m or strict:
-            eq_next = alloc_var()
-            clauses.append([-prev_eq, -same[k], eq_next])
-            clauses.append([-eq_next, prev_eq])
-            clauses.append([-eq_next, same[k]])
-            prev_eq = eq_next
-    if strict:
-        clauses.append([-prev_eq])
-
-
-def solve_unit_cadical(shard, dp2_comp, dn2_comp, mode, conf_limit, forced_zero_names):
-    """Compact Bucketed-MDD CNF encoding solved via C++ CaDiCaL (zero `pindakaas` / zero timer threads)."""
-    i, j = shard["i"], shard["j"]
-    rem = shard["rem_budget"]
-    vpool = IDPool()
-    z_lit = [vpool.id(f"z_{u}") for u in range(len(PTS))]
-    clauses = []
-
-    for idxs in ALL_LINES:
-        lits = [z_lit[u] for u in idxs]
-        if len(lits) <= 5:
-            for a, b, c in combinations(lits, 3):
-                clauses.append([-a, -b, -c])
-        else:
-            cnf_c = CardEnc.atmost(lits=lits, bound=2, vpool=vpool, encoding=CardEncType.seqcounter)
-            clauses.extend(cnf_c.clauses)
-
-    cnf_tot = CardEnc.equals(lits=z_lit, bound=34, vpool=vpool, encoding=CardEncType.totalizer)
-    clauses.extend(cnf_tot.clauses)
-
-    for k in range(N):
-        u_diag = IDX[(k, k)]
-        clauses.append([z_lit[u_diag]] if k in (i, j) else [-z_lit[u_diag]])
-
-    if dp2_comp is not None:
-        for seg, cnt in zip(DP2_SEGS, dp2_comp):
-            seg_lits = [z_lit[u] for u in seg]
-            if cnt == 0:
-                for lit in seg_lits:
-                    clauses.append([-lit])
-            else:
-                ce = CardEnc.equals(lits=seg_lits, bound=cnt, vpool=vpool, encoding=CardEncType.seqcounter)
-                clauses.extend(ce.clauses)
-
-    if dn2_comp is not None:
-        for seg, cnt in zip(DN2_SEGS, dn2_comp):
-            seg_lits = [z_lit[u] for u in seg]
-            if cnt == 0:
-                for lit in seg_lits:
-                    clauses.append([-lit])
-            else:
-                ce = CardEnc.equals(lits=seg_lits, bound=cnt, vpool=vpool, encoding=CardEncType.seqcounter)
-                clauses.extend(ce.clauses)
-
-    for u, (px, py) in enumerate(PTS):
-        if px != py and RC[u] > rem:
-            clauses.append([-z_lit[u]])
-
-    pb_lits = []
-    pb_weights = []
-    for u, (px, py) in enumerate(PTS):
-        if px != py and 0 < RC[u] <= rem:
-            pb_lits.append(z_lit[u])
-            pb_weights.append(RC[u])
-
-    for name, w, idxs in DUAL_LINES:
-        line_lits = [z_lit[u] for u in idxs]
-        if name in forced_zero_names or w > rem:
-            ce = CardEnc.equals(lits=line_lits, bound=2, vpool=vpool, encoding=CardEncType.seqcounter)
-            clauses.extend(ce.clauses)
-        else:
-            max_s = min(2, rem // w)
-            if max_s == 1:
-                s1 = vpool.id()
-                ce = CardEnc.equals(lits=line_lits + [s1], bound=2, vpool=vpool, encoding=CardEncType.seqcounter)
-                clauses.extend(ce.clauses)
-                pb_lits.append(s1)
-                pb_weights.append(w)
-            else:
-                s1 = vpool.id()
-                s2 = vpool.id()
-                clauses.append([-s2, s1])
-                ce = CardEnc.equals(lits=line_lits + [s1, s2], bound=2, vpool=vpool, encoding=CardEncType.seqcounter)
-                clauses.extend(ce.clauses)
-                pb_lits.extend([s1, s2])
-                pb_weights.extend([w, w])
-
-    encode_pb_equals_bucketed_mdd(clauses, vpool.id, pb_lits, pb_weights, rem)
-
-    need_main_lex = not (mode == "sym21" and dp2_comp != dn2_comp)
-    if need_main_lex:
-        add_lex_leq_cnf(
+def solve_unit_cadical(shard, dp2_comp, dn2_comp, mode, conf_limit, forced_zero_names,
+                       cnf_path=None, drat_path=None):
+    """Compact Bucketed-MDD CNF encoding solved via C++ CaDiCaL with optional DIMACS CNF & DRAT export."""
+    z_lit, clauses, max_var = build_unit_cnf(shard, dp2_comp, dn2_comp, mode, forced_zero_names, use_pysat_card=True)
+    if cnf_path is not None:
+        write_dimacs_cnf(
+            cnf_path,
             clauses,
-            vpool.id,
-            [z_lit[u1] for u1, _ in UPPER_PAIRS_IDX],
-            [z_lit[u2] for _, u2 in UPPER_PAIRS_IDX],
-            strict=True,
+            max_var,
+            comment_header=f"n=22 checkerboard no-three-in-line |S|=34 unit {shard['shard_id']} mode={mode}",
         )
-    if shard["central_sym_pair"] and dp2_comp is None and dn2_comp is None:
-        add_lex_leq_cnf(clauses, vpool.id, z_lit, [z_lit[IDX[(21 - x, 21 - y)]] for (x, y) in PTS], strict=True)
-        add_lex_leq_cnf(clauses, vpool.id, z_lit, [z_lit[IDX[(21 - y, 21 - x)]] for (x, y) in PTS], strict=True)
+
+    # If the MDD compiler already detected root-level PB unsatisfiability (empty clause `[]`),
+    # write an immediate empty-clause DRAT proof `0` without needing solver execution!
+    if any(len(cl) == 0 for cl in clauses):
+        if drat_path is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(drat_path)), exist_ok=True)
+            with open(drat_path, "w", encoding="utf-8") as pf:
+                pf.write("0\n")
+        return "INFEASIBLE", 0.0, 0, None
 
     t0 = time.time()
-    with PySatSolver(name=PYSAT_SOLVER_NAME, bootstrap_with=clauses) as slv:
+    want_proof = (drat_path is not None)
+    with PySatSolver(name=PYSAT_SOLVER_NAME, bootstrap_with=clauses, with_proof=want_proof) as slv:
         if conf_limit > 0:
             slv.conf_budget(int(conf_limit))
             sat = slv.solve_limited()
@@ -565,6 +655,14 @@ def solve_unit_cadical(shard, dp2_comp, dn2_comp, mode, conf_limit, forced_zero_
         stats = slv.accum_stats() or {}
         conflicts = stats.get("conflicts", 0)
         if sat is False:
+            if want_proof:
+                os.makedirs(os.path.dirname(os.path.abspath(drat_path)), exist_ok=True)
+                proof_lines = slv.get_proof() or []
+                with open(drat_path, "w", encoding="utf-8") as pf:
+                    for pl in proof_lines:
+                        pf.write(pl.rstrip("\r\n") + "\n")
+                    if not proof_lines or proof_lines[-1].strip() != "0":
+                        pf.write("0\n")
             return "INFEASIBLE", dt, conflicts, None
         elif sat is True:
             model_set = set(slv.get_model())
@@ -585,16 +683,30 @@ def format_unit_id(sid, dp2_comp, dn2_comp):
 
 
 def worker_entry(task):
-    shard, dp2_comp, dn2_comp, mode, engine, workers, max_time, conf_limit, forced_zero = task
+    shard, dp2_comp, dn2_comp, mode, engine, workers, max_time, conf_limit, forced_zero, cnf_dir, drat_dir = task
     unit_id = format_unit_id(shard["shard_id"], dp2_comp, dn2_comp)
+    cnf_path = os.path.join(cnf_dir, f"{unit_id}.cnf") if cnf_dir else None
+    drat_path = os.path.join(drat_dir, f"{unit_id}.drat") if drat_dir else None
+
     use_cadical = (engine == "cadical") or (engine == "auto" and PYSAT_SOLVER_NAME is not None)
     used_engine = f"pysat:{PYSAT_SOLVER_NAME}" if use_cadical else "ortools:cdcl"
 
     if use_cadical:
         st_name, dt, conflicts, witness = solve_unit_cadical(
-            shard, dp2_comp, dn2_comp, mode, conf_limit, forced_zero
+            shard, dp2_comp, dn2_comp, mode, conf_limit, forced_zero,
+            cnf_path=cnf_path, drat_path=drat_path,
         )
     else:
+        if cnf_path is not None:
+            _, clauses, max_var = build_unit_cnf(
+                shard, dp2_comp, dn2_comp, mode, forced_zero, use_pysat_card=False
+            )
+            write_dimacs_cnf(
+                cnf_path,
+                clauses,
+                max_var,
+                comment_header=f"n=22 checkerboard no-three-in-line |S|=34 unit {unit_id} mode={mode}",
+            )
         st_name, dt, conflicts, witness = solve_unit_cpsat(
             shard, dp2_comp, dn2_comp, mode, workers, max_time, forced_zero
         )
@@ -620,16 +732,11 @@ def worker_entry(task):
 
 
 def load_checkpoint_state(ckpt_path):
-    """
-    Seamlessly loads Stage-1/2 whole shards, v3.1 6-way `DP_2` sub-shards,
-    v3.2 `legacy_split` (`DP_2 x DN_2` rescue of partial 6-way shards),
-    and v3.2 `sym21` (`21`-way symmetric `DP_2 x DN_2` micro-shards).
-    """
     proven_shards = set()
     legacy_started = set()
-    proven_dp2 = defaultdict(set)            # sid -> set of proven c_dp (6 -> proven shard)
-    proven_legacy_dn2 = defaultdict(set)     # (sid, c_dp) -> set of proven c_dn (6 -> proven c_dp)
-    proven_sym21 = defaultdict(set)          # sid -> set of proven (c_dp, c_dn) with a <= b (21 -> proven shard)
+    proven_dp2 = defaultdict(set)
+    proven_legacy_dn2 = defaultdict(set)
+    proven_sym21 = defaultdict(set)
     total_conflicts = 0
     total_cpu_sec = 0.0
 
@@ -650,7 +757,8 @@ def load_checkpoint_state(ckpt_path):
 
                 if st in ("INFEASIBLE", "OPTIMAL", "FEASIBLE"):
                     if dp2 is None:
-                        proven_shards.add(sid)
+                        if rec.get("via") is None:
+                            proven_shards.add(sid)
                     elif dn2 is None:
                         legacy_started.add(sid)
                         proven_dp2[sid].add(tuple(dp2))
@@ -684,48 +792,98 @@ def print_status(ckpt_path):
     shards = enumerate_121_shards()
     st = load_checkpoint_state(ckpt_path)
     proven_shards = st["proven_shards"]
-    proven_dp2 = st["proven_dp2"]
-    proven_legacy_dn2 = st["proven_legacy_dn2"]
-    proven_sym21 = st["proven_sym21"]
-
-    partial_legacy = {}
-    for sid in st["legacy_started"]:
-        if sid not in proven_shards:
-            done_dp2 = len(proven_dp2[sid])
-            sub_dn2 = sum(
-                len(proven_legacy_dn2[(sid, c)])
-                for c in DP2_COMPOSITIONS
-                if c not in proven_dp2[sid]
-            )
-            partial_legacy[sid] = f"{done_dp2}/6" + (f"+{sub_dn2}dn2" if sub_dn2 else "")
-
-    partial_sym21 = {
-        sid: f"{len(pairs)}/21"
-        for sid, pairs in proven_sym21.items()
-        if sid not in proven_shards and len(pairs) > 0
-    }
-
     print(f"=== Checkpoint Status: {ckpt_path} ===")
-    print(f"Active SAT Engine (`auto`): {f'pysat ({PYSAT_SOLVER_NAME}, Bucketed-MDD v3.2)' if PYSAT_SOLVER_NAME else 'ortools pure-CDCL'}")
+    print(f"Active SAT Engine (`auto`): {f'pysat ({PYSAT_SOLVER_NAME}, Bucketed-MDD v3.3)' if PYSAT_SOLVER_NAME else 'ortools pure-CDCL'}")
     print(f"Fully Proven INFEASIBLE Shards : {len(proven_shards)} / 121")
-    print(f"Partial 6-Way Shards (rescuing): {len(partial_legacy)} ({partial_legacy if len(partial_legacy) <= 8 else '...'})")
-    print(f"Partial 21-Way Shards (sym21)  : {len(partial_sym21)} ({partial_sym21 if len(partial_sym21) <= 8 else '...'})")
     print(f"Remaining Unclosed Shards      : {121 - len(proven_shards)}")
     print(f"Cumulative Logged Conflicts    : {st['total_conflicts']:,}")
     print(f"Cumulative Solver CPU Time     : {st['total_cpu_sec'] / 3600.0:.2f} core-hours ({st['total_cpu_sec']:.1f}s)")
-    rem_bands = defaultdict(int)
-    for s in shards:
-        if s["shard_id"] not in proven_shards:
-            band = f"rem {(s['rem_budget']//20)*20:3d}..{(s['rem_budget']//20)*20+19:3d}"
-            rem_bands[band] += 1
-    for b_k in sorted(rem_bands):
-        print(f"  Pending in {b_k}: {rem_bands[b_k]} shards")
+
+
+def resolve_spot_check_shards(spec: str):
+    shards_ordered = enumerate_121_shards(order="high-cost")
+    by_id = {s["shard_id"]: s for s in shards_ordered}
+    spec_s = spec.strip()
+    if spec_s.lower().startswith("fast"):
+        k_str = spec_s[4:] or "5"
+        k = max(1, min(121, int(k_str)))
+        return shards_ordered[:k]
+    chosen = []
+    for tok in spec_s.split(","):
+        sid = tok.strip()
+        if not sid:
+            continue
+        if sid not in by_id:
+            raise SystemExit(f"Unknown shard_id '{sid}'. Valid example: D0_00_21, D0_00_01, or 'fast5'.")
+        chosen.append(by_id[sid])
+    return chosen
+
+
+def run_spot_check(args):
+    target_shards = resolve_spot_check_shards(args.spot_check)
+    forced_zero = {"D_0", "DP_2", "DN_2", "DP_4", "DN_4", "S_20", "S_22"}
+    tasks = []
+    for s in target_shards:
+        if args.subsplit:
+            for c_dp, c_dn in SYM21_PAIRS:
+                tasks.append((
+                    s, c_dp, c_dn, "sym21",
+                    args.engine, args.workers_per_job, args.time_limit, args.conf_limit,
+                    forced_zero, args.cnf_dir, args.drat_dir,
+                ))
+        else:
+            tasks.append((
+                s, None, None, "whole",
+                args.engine, args.workers_per_job, args.time_limit, args.conf_limit,
+                forced_zero, args.cnf_dir, args.drat_dir,
+            ))
+
+    print("=" * 76)
+    print(f"CLEAN-ROOM SPOT-CHECK (zero checkpoint trust): {len(target_shards)} shards ({len(tasks)} units)")
+    if args.cnf_dir:
+        print(f"Exporting standalone DIMACS .cnf files to : {args.cnf_dir}")
+    if args.drat_dir:
+        print(f"Exporting DRAT UNSAT certificates to      : {args.drat_dir}")
+    print("=" * 76)
+
+    t0 = time.time()
+    pool = mp.Pool(processes=min(args.jobs, len(tasks))) if (args.jobs > 1 and len(tasks) > 1) else None
+    iterator = pool.imap_unordered(worker_entry, tasks) if pool else (worker_entry(t) for t in tasks)
+
+    per_shard_ok = defaultdict(int)
+    per_shard_conf = defaultdict(int)
+    per_shard_sec = defaultdict(float)
+    expected_units = 21 if args.subsplit else 1
+    any_fail = False
+    try:
+        for res in iterator:
+            sid = res["shard_id"]
+            per_shard_conf[sid] += res["conflicts"]
+            per_shard_sec[sid] += res["elapsed_sec"]
+            if res["status"] == "INFEASIBLE":
+                per_shard_ok[sid] += 1
+            else:
+                any_fail = True
+                print(f"  [ALERT] {res['unit_id']} returned status={res['status']}!")
+    finally:
+        if pool:
+            pool.close()
+            pool.join()
+
+    for s in target_shards:
+        sid = s["shard_id"]
+        ok_cnt = per_shard_ok[sid]
+        verdict = "INFEASIBLE [REPRODUCED]" if ok_cnt == expected_units else f"INCOMPLETE ({ok_cnt}/{expected_units})"
+        print(f"  {sid} (rem={s['rem_budget']:3d}) | {ok_cnt:2d}/{expected_units:2d} units | "
+              f"conf={per_shard_conf[sid]:9,d} | cpu={per_shard_sec[sid]:6.2f}s | {verdict}")
+    print("-" * 76)
+    print(f"Spot-check wall time: {time.time() - t0:.2f}s | Verdict: {'PASS' if not any_fail else 'FAIL'}")
+    print("=" * 76)
 
 
 def run_self_test():
     print(f"[Self-Test] Detected python-sat solver: {PYSAT_SOLVER_NAME or 'Not installed (using ortools pure-CDCL)'}")
 
-    # 1. Exhaustive 2,048-case repeated-weight truth-table test of `encode_pb_equals_bucketed_mdd`
     w8 = [1, 1, 1, 3, 3, 5, 5, 8]
     for target_b in (0, 1, 4, 7, 12, 19, 27, 26):
         for mask in range(256):
@@ -753,8 +911,6 @@ def run_self_test():
             assert feas == exp, f"Bucketed MDD mismatch at target={target_b}, bits={bits}"
     print("[1/4] Exhaustive 2,048-case repeated-weight truth-table verification of Bucketed MDD PASSED.")
 
-    # 2. Verify point-for-point main-diagonal mirror `sigma_main(DP2_SEGS) == DN2_SEGS`
-    #    and verify all 190 x 190 = 36,100 (DP_2, DN_2) point-pair configs map onto `SYM21_PAIRS`!
     for a_seg, b_seg in zip(DP2_SEGS, DN2_SEGS):
         assert [(PTS[u][1], PTS[u][0]) for u in a_seg] == [PTS[v] for v in b_seg]
     comp_to_idx = {c: idx for idx, c in enumerate(DP2_COMPOSITIONS)}
@@ -769,11 +925,9 @@ def run_self_test():
             if comp_to_idx[c_dp] <= comp_to_idx[c_dn]:
                 assert (c_dp, c_dn) in sym21_set
             else:
-                # Mirror under sigma_main lands in sym21_set!
                 assert (c_dn, c_dp) in sym21_set
     print("[2/4] Verified all 36,100 (DP_2, DN_2) pair configurations fold onto 21 `sym21` micro-shards.")
 
-    # 3. Verify checkpoint backward compatibility (`5/6` legacy rescue -> `6/6` promotion)
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
         tmp_ckpt = tf.name
         for c in DP2_COMPOSITIONS[:5]:
@@ -791,26 +945,36 @@ def run_self_test():
     assert "D0_03_11" in st_test["proven_shards"]
     print("[3/4] Verified seamless `5/6` legacy checkpoint rescue & auto-promotion.")
 
-    # 4. Smoke-test all 21 `sym21` micro-shards of D0_00_01
     shards_map = {s["shard_id"]: s for s in enumerate_121_shards()}
     forced = {"D_0", "DP_2", "DN_2", "DP_4", "DN_4", "S_20", "S_22"}
     t0 = time.time()
-    for c_dp, c_dn in SYM21_PAIRS:
-        res = worker_entry((shards_map["D0_00_01"], c_dp, c_dn, "sym21", "auto", 1, 15.0, 0, forced))
-        assert res["status"] == "INFEASIBLE", f"Unexpected: {res}"
-    print(f"[4/4] All 21 `sym21` micro-shards of D0_00_01 proven INFEASIBLE in {time.time() - t0:.2f}s total.")
-    print("ENDGAME SOLVER v3.2 SELF-TEST PASSED SUCCESSFULLY.")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for idx_p, (c_dp, c_dn) in enumerate(SYM21_PAIRS):
+            c_dir = tmp_dir if idx_p == 0 else None
+            d_dir = tmp_dir if (idx_p == 0 and PYSAT_SOLVER_NAME is not None) else None
+            res = worker_entry((shards_map["D0_00_01"], c_dp, c_dn, "sym21", "auto", 1, 15.0, 0, forced, c_dir, d_dir))
+            assert res["status"] == "INFEASIBLE", f"Unexpected: {res}"
+        cnf_files = [fn for fn in os.listdir(tmp_dir) if fn.endswith(".cnf")]
+        assert len(cnf_files) == 1, f"Expected exported DIMACS .cnf file, got {cnf_files}"
+    print(f"[4/4] All 21 `sym21` micro-shards of D0_00_01 proven INFEASIBLE + DIMACS .cnf export verified in {time.time() - t0:.2f}s.")
+    print("ENDGAME SOLVER v3.3 SELF-TEST PASSED SUCCESSFULLY.")
 
 
 def main():
     cpu_total = os.cpu_count() or 4
     default_jobs = max(1, cpu_total - 1)
 
-    parser = argparse.ArgumentParser(description="Endgame v3.2 Bucketed-MDD + 21-Way Symmetric Solver for D_mono(22)")
+    parser = argparse.ArgumentParser(description="Endgame v3.3 Bucketed-MDD + Spot-Check & DRAT/CNF Solver for D_mono(22)")
     parser.add_argument("--status", action="store_true", help="Print checkpoint summary dashboard and exit")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in partition & solver verification")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in partition, CNF export & solver verification")
+    parser.add_argument("--spot-check", type=str, default="",
+                        help="Clean-room re-solve specific shards without trusting checkpoint (e.g. 'fast5' or 'D0_00_21,D0_00_01')")
+    parser.add_argument("--cnf-dir", type=str, default="",
+                        help="Optional output directory for standard DIMACS .cnf formulas (verifiable by kissat/cadical/cake_lpr)")
+    parser.add_argument("--drat-dir", type=str, default="",
+                        help="Optional output directory for DRAT UNSAT proof certificates (requires python-sat Cadical)")
     parser.add_argument("--subsplit", action="store_true",
-                        help="Enable DP_2 x DN_2 micro-sharding (rescues partial 6-way shards + 21-way sym21 for rest)")
+                        help="Enable DP_2 x DN_2 micro-sharding (21-way sym21 + partial 6-way rescue)")
     parser.add_argument("--engine", choices=["auto", "cadical", "cpsat"], default="auto",
                         help="Solver backend: auto prefers CaDiCaL (python-sat) if installed")
     parser.add_argument("--order", choices=["high-cost", "sweet-spot"], default="high-cost",
@@ -818,20 +982,26 @@ def main():
     parser.add_argument("--jobs", type=int, default=default_jobs, help="Parallel worker processes")
     parser.add_argument("--workers-per-job", type=int, default=1, help="Threads per worker (for cpsat)")
     parser.add_argument("--time-limit", type=float, default=0.0,
-                        help="Time limit per unit in seconds for cpsat (0 = unlimited exact solve, recommended)")
+                        help="Time limit per unit in seconds for cpsat (0 = unlimited exact solve)")
     parser.add_argument("--conf-limit", type=int, default=0,
-                        help="Conflict budget per unit for CaDiCaL (0 = unlimited exact solve, zero wasted work)")
+                        help="Conflict budget per unit for CaDiCaL (0 = unlimited exact solve)")
     parser.add_argument("--checkpoint", type=str, default="n22_shards_checkpoint.jsonl",
                         help="Shared JSONL checkpoint file path")
     parser.add_argument("--witness-out", type=str, default="n22_witness_34.json",
                         help="Output JSON path if a 34-point witness is found")
     args = parser.parse_args()
 
+    if args.drat_dir and PYSAT_SOLVER_NAME is None:
+        raise SystemExit("Error: --drat-dir requires `python-sat` (`pip install python-sat`) to emit CaDiCaL DRAT proofs.")
+
     if args.status:
         print_status(args.checkpoint)
         return
     if args.self_test:
         run_self_test()
+        return
+    if args.spot_check:
+        run_spot_check(args)
         return
     if args.engine == "cadical" and PYSAT_SOLVER_NAME is None:
         raise SystemExit("Error: --engine cadical requested, but `python-sat` solver unavailable.")
@@ -844,9 +1014,10 @@ def main():
     proven_legacy_dn2 = st["proven_legacy_dn2"]
     proven_sym21 = st["proven_sym21"]
     forced_zero = {"D_0", "DP_2", "DN_2", "DP_4", "DN_4", "S_20", "S_22"}
+    cnf_dir = args.cnf_dir or None
+    drat_dir = args.drat_dir or None
 
     tasks = []
-    # Priority 1: Rescue partially started 6-way shards first (unlocks 5/6 stragglers immediately!)
     if args.subsplit:
         for s in shards:
             sid = s["shard_id"]
@@ -860,10 +1031,10 @@ def main():
                     if c_dn not in done_dn2:
                         tasks.append((
                             s, c_dp, c_dn, "legacy_split",
-                            args.engine, args.workers_per_job, args.time_limit, args.conf_limit, forced_zero
+                            args.engine, args.workers_per_job, args.time_limit, args.conf_limit,
+                            forced_zero, cnf_dir, drat_dir,
                         ))
 
-    # Priority 2: Dispatch all untouched shards via 21-way symmetric `sym21` (or whole-shard if not --subsplit)
     for s in shards:
         sid = s["shard_id"]
         if sid in proven_shards:
@@ -876,12 +1047,14 @@ def main():
                 if (c_dp, c_dn) not in done_21:
                     tasks.append((
                         s, c_dp, c_dn, "sym21",
-                        args.engine, args.workers_per_job, args.time_limit, args.conf_limit, forced_zero
+                        args.engine, args.workers_per_job, args.time_limit, args.conf_limit,
+                        forced_zero, cnf_dir, drat_dir,
                     ))
         else:
             tasks.append((
                 s, None, None, "whole",
-                args.engine, args.workers_per_job, args.time_limit, args.conf_limit, forced_zero
+                args.engine, args.workers_per_job, args.time_limit, args.conf_limit,
+                forced_zero, cnf_dir, drat_dir,
             ))
 
     eng_label = f"pysat:{PYSAT_SOLVER_NAME}+BucketMDD" if (args.engine != "cpsat" and PYSAT_SOLVER_NAME) else "ortools:cdcl"

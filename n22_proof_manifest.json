@@ -1,5 +1,6 @@
 {
   "theorem": "D_mono(22) = 33",
+  "verification_scope": "Verifies exact 61-line rational dual (6470/187) and 100% leaf-level combinatorial partition completeness across all 121 x 36,100 = 4,368,100 (DP_2, DN_2) placements logged in checkpoint_file. Individual leaf UNSAT status comes from Cadical195; use n22_endgame_solver.py --spot-check / --cnf-dir / --drat-dir for clean-room solver reproduction and external DRAT proof checking.",
   "verified_complete_unsat_34": true,
   "checkpoint_file": "n22_shards_checkpoint.jsonl",
   "checkpoint_sha256": "173db31464c90feab41d42c0988b676a6a218e63101a48c4a6e22b95c7b682ea",

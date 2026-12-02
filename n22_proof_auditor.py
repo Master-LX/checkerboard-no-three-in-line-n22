@@ -3,26 +3,34 @@
 """
 n22_proof_auditor.py
 ====================
-Standalone Zero-Trust Proof Auditor & Cryptographic Manifest Generator
-for the Complete 121-Shard Disproof of |S| = 34 (`D_mono(22) = 33`).
+Standalone Partition-Coverage & Rational Dual Verifier
+for the 121-Shard Disproof of |S| = 34 (`D_mono(22) = 33`).
 
-Usage on your Windows PC (`C:\\Users\\mac\\Desktop`):
+Usage:
   python n22_proof_auditor.py
   python n22_proof_auditor.py --checkpoint n22_shards_checkpoint.jsonl --out n22_proof_manifest.json
   python n22_proof_auditor.py --self-test
 
-What this standalone auditor verifies from first principles (zero solver imports):
+What this standalone verifier checks from first principles (zero solver imports):
 1. Recomputes the exact 61-line rational dual (`D = 187`, `2*sum(w) = 6470`), verifying
    every cell of `C_0(22)` has coverage >= 187 and `rem_budget = 112 - (rc_{i,i} + rc_{j,j})`.
 2. Verifies every one of the `C(22, 2) = 231` main-diagonal pairs `{(i,i), (j,j)}` maps
    under 180-degree rotation `(x, y) -> (21 - x, 21 - y)` into the 121 canonical shards (`i + j <= 21`).
 3. For EACH of the 121 canonical shards, explicitly constructs the `190 x 190 = 36,100` grid of
    all `(DP_2 pair, DN_2 pair)` placements and verifies that 100% of all 36,100 placements (or
-   their `sigma_main` mirrors `(x, y) <-> (y, x)`) are covered by `INFEASIBLE` certificates in
-   `n22_shards_checkpoint.jsonl`, with ZERO `FEASIBLE` witnesses and ZERO uncovered gaps.
-4. Computes the SHA-256 cryptographic digest of `n22_shards_checkpoint.jsonl`, aggregates exact
-   conflict & CPU-time statistics per budget band and per proof mode, and writes an archival
-   certificate `n22_proof_manifest.json`.
+   their `sigma_main` mirrors `(x, y) <-> (y, x)`) are covered by explicit leaf `INFEASIBLE`
+   records in `n22_shards_checkpoint.jsonl` (ignoring synthetic parent summary markers),
+   with ZERO `FEASIBLE` witnesses and ZERO uncovered combinatorial gaps.
+4. Computes the SHA-256 digest of `n22_shards_checkpoint.jsonl`, aggregates conflict and CPU-time
+   telemetry per budget band and closure mode, and writes `n22_proof_manifest.json`.
+
+Trust Boundary & Independent Solver Reproduction Note:
+  This script verifies rational dual validity and 100% combinatorial partition completeness
+  of a solver checkpoint log; it does NOT replay DRAT/LRAT solver refutation traces (which
+  would occupy tens of gigabytes across 3.475 billion CDCL conflicts). To independently
+  re-solve shards from scratch in clean-room mode, or to export standard DIMACS `.cnf` formulas
+  and `.drat` UNSAT certificates for external checkers (`drat-trim`, `cake_lpr`, `kissat`), run:
+      python n22_endgame_solver.py --spot-check fast5 --subsplit --cnf-dir cnf_out --drat-dir drat_out
 """
 
 import argparse
@@ -85,7 +93,6 @@ def recompute_dual_and_geometry():
     dp2_cells = [IDX[p] for p in PTS if p[0] - p[1] == 2]
     dn2_cells = [IDX[p] for p in PTS if p[1] - p[0] == 2]
     assert len(dp2_cells) == 20 and len(dn2_cells) == 20
-    # Verify exact point-for-point main-diagonal reflection between DP_2 and DN_2
     assert [(PTS[u][1], PTS[u][0]) for u in dp2_cells] == [PTS[v] for v in dn2_cells]
 
     return rc, dp2_cells, dn2_cells
@@ -121,14 +128,12 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
                 assert 0 <= ri < rj < N and ri + rj <= 21
                 assert f"D0_{ri:02d}_{rj:02d}" in canonical_shards
 
-    # Precompute 36,100 -> (a, b) composition index map (6 x 6 = 36 cells)
     dp2_segs = (set(dp2_cells[:7]), set(dp2_cells[7:14]), set(dp2_cells[14:]))
-    dn2_segs = (set(dn2_cells[:7]), set(dn2_cells[7:14]), set(dn2_cells[14:]))
-    pair_counts_dp2 = Counter_a = [0] * 6
+    pair_counts_dp2 = [0] * 6
     for u1, u2 in combinations(dp2_cells, 2):
         s = {u1, u2}
         c = tuple(len(s & seg) for seg in dp2_segs)
-        Counter_a[COMP_TO_ID[c]] += 1
+        pair_counts_dp2[COMP_TO_ID[c]] += 1
     assert sum(pair_counts_dp2) == 190
 
     # 2. Stream checkpoint & compute SHA-256
@@ -183,8 +188,6 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
             mode = rec.get("mode")
 
             if dp2 is None:
-                # Only count genuine solver whole-shard proofs here if `via` is absent;
-                # synthetic parent summary markers have `"via"` and are independently verified below!
                 if rec.get("via") is None:
                     whole_unsat.add(sid)
             elif dn2 is None:
@@ -202,7 +205,7 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
                 else:
                     sym21_unsat[sid].add((b, a))
 
-    # 3. Zero-trust combinatorial coverage check for EVERY shard (ignoring synthetic `via` parent lines!)
+    # 3. Leaf-level combinatorial partition completeness check (ignoring synthetic `via` parent markers)
     closure_mechanism = {}
     uncovered_shards = []
 
@@ -211,7 +214,6 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
             closure_mechanism[sid] = "whole_shard"
             continue
 
-        # Check legacy 6-way + DN_2 rescue coverage across all 6 DP_2 compositions:
         eff_dp2 = set(legacy_dp2[sid])
         rescued_any = False
         for a in range(6):
@@ -222,7 +224,6 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
             closure_mechanism[sid] = "6way_plus_dn2_rescue" if rescued_any else "6way_dp2"
             continue
 
-        # Check 21-way symmetric `DP_2 x DN_2` coverage across all 36 (a, b) cells:
         all_36_covered = True
         for a in range(6):
             for b in range(6):
@@ -270,6 +271,13 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
 
     manifest = {
         "theorem": "D_mono(22) = 33",
+        "verification_scope": (
+            "Verifies exact 61-line rational dual (6470/187) and 100% leaf-level combinatorial "
+            "partition completeness across all 121 x 36,100 = 4,368,100 (DP_2, DN_2) placements "
+            "logged in checkpoint_file. Individual leaf UNSAT status comes from Cadical195; "
+            "use n22_endgame_solver.py --spot-check / --cnf-dir / --drat-dir for clean-room "
+            "solver reproduction and external DRAT proof checking."
+        ),
         "verified_complete_unsat_34": verified_complete,
         "checkpoint_file": os.path.basename(ckpt_path),
         "checkpoint_sha256": sha256_hex,
@@ -311,9 +319,9 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
             json.dump(manifest, mf, indent=2, ensure_ascii=False)
 
     if not quiet:
-        print("=" * 70)
-        print("ZERO-TRUST PROOF AUDIT REPORT FOR D_mono(22) = 33")
-        print("=" * 70)
+        print("=" * 74)
+        print("PARTITION-COVERAGE & RATIONAL DUAL AUDIT FOR D_mono(22) = 33")
+        print("=" * 74)
         print(f"Checkpoint File       : {ckpt_path}")
         print(f"SHA-256 Digest        : {sha256_hex}")
         print(f"Canonical Shards      : {len(closure_mechanism)} / 121 (covering all 231 D_0 pairs)")
@@ -322,25 +330,29 @@ def audit_checkpoint(ckpt_path, manifest_out=None, quiet=False):
         print(f"Cumulative Conflicts  : {total_conf:,}")
         print(f"Cumulative CPU Time   : {total_sec / 3600.0:.2f} core-hours ({total_sec:.1f}s)")
         print(f"Closure Modes         : {dict(sorted(by_mechanism.items()))}")
-        print("-" * 70)
+        print("-" * 74)
         for b_name, b_val in sorted(band_stats.items()):
             print(f"  {b_name:12s} | {b_val['shards']:3d} shards | "
                   f"{b_val['conflicts']:13,d} conflicts | {b_val['cpu_hours']:6.2f} core-h")
-        print("-" * 70)
+        print("-" * 74)
+        print("Note on Trust Boundary: Dual bound (6470/187) and 100% leaf partition coverage")
+        print("(4,368,100 DP_2 x DN_2 cases) are verified from first principles; individual")
+        print("leaf INFEASIBLE records reflect logged Cadical195 runs. To re-solve shards")
+        print("independently or export DIMACS .cnf / .drat proofs, run:")
+        print("  python n22_endgame_solver.py --spot-check fast5 --subsplit --cnf-dir cnf_out")
+        print("-" * 74)
         if verified_complete:
-            print("AUDIT VERDICT: PASS — ALL 121 SHARDS LEAF-VERIFIED INFEASIBLE -> D_mono(22) = 33!")
+            print("PARTITION AUDIT VERDICT: PASS — ALL 121 SHARDS COVERED WITH ZERO GAPS.")
         else:
-            print(f"AUDIT VERDICT: INCOMPLETE — missing shards: {uncovered_shards[:10]}")
+            print(f"PARTITION AUDIT VERDICT: INCOMPLETE — missing shards: {uncovered_shards[:10]}")
         if manifest_out:
             print(f"Saved archival JSON manifest to: {manifest_out}")
-        print("=" * 70)
+        print("=" * 74)
 
     return manifest
 
 
 def run_self_test():
-    # Build a synthetic mixed-mode checkpoint exercising ALL 4 closure mechanisms:
-    # 19 whole_shard + 30 6way_dp2 + 7 6way_plus_dn2_rescue + 65 21way_sym21 = 121 shards!
     rc, _, _ = recompute_dual_and_geometry()
     diag_rc = [rc[IDX[(k, k)]] for k in range(N)]
     shards = []
@@ -360,7 +372,6 @@ def run_self_test():
                 for c in DP2_COMPOSITIONS:
                     tf.write(json.dumps({"shard_id": sid, "dp2_comp": list(c), "status": "INFEASIBLE",
                                          "conflicts": 500, "elapsed_sec": 0.5}) + "\n")
-                # Also test that synthetic `via` summary records are ignored (not trusted blindly!)
                 tf.write(json.dumps({"shard_id": sid, "dp2_comp": None, "via": "6-way_DP2_subshards",
                                      "status": "INFEASIBLE", "conflicts": 0, "elapsed_sec": 0.0}) + "\n")
             elif idx < 56:
@@ -393,10 +404,9 @@ def run_self_test():
         "whole_shard": 19,
     }
 
-    # Test tamper / gap detection: drop 1 leaf record even when a fake `via` summary line is present!
     with open(p_complete, "r", encoding="utf-8") as f:
         lines = f.readlines()
-    lines.pop()  # remove last sym21 leaf of shard #121!
+    lines.pop()
     lines.append(json.dumps({"shard_id": shards[-1][3], "dp2_comp": None,
                              "via": "21-way_DP2xDN2_sym", "status": "INFEASIBLE"}) + "\n")
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf2:
@@ -408,16 +418,16 @@ def run_self_test():
     os.remove(p_gap)
     assert m_gap["verified_complete_unsat_34"] is False
     assert shards[-1][3] in m_gap["uncovered_shards"]
-    print("ZERO-TRUST PROOF AUDITOR SELF-TEST PASSED (complete + tamper/gap detection verified).")
+    print("PARTITION-COVERAGE & DUAL VERIFIER SELF-TEST PASSED (complete + gap detection verified).")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Standalone Zero-Trust Auditor for n=22 Checkpoint Proof")
+    parser = argparse.ArgumentParser(description="Standalone Partition-Coverage & Dual Verifier for n=22 Checkpoint")
     parser.add_argument("--checkpoint", type=str, default="n22_shards_checkpoint.jsonl",
                         help="Path to n22_shards_checkpoint.jsonl")
     parser.add_argument("--out", type=str, default="n22_proof_manifest.json",
-                        help="Output JSON certificate manifest path")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in zero-trust auditor tests")
+                        help="Output JSON summary manifest path")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in partition-coverage verifier tests")
     args = parser.parse_args()
 
     if args.self_test:
